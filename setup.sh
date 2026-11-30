@@ -196,10 +196,20 @@ fi
 step "Starting the agent"
 JOINED_ROLES="$(printf '%s' "${ROLES}" | tr ' ' ',')"
 JOINED_PROJECTS="$(IFS=','; printf '%s' "${PROJECT_LIST[*]}")"
+# 1 CPU AND 2 GiB, ONE COPY (30 Nov 2026): the agent runs Terraform, which needs the memory (Cloud Run's default of
+# 512 MiB is too little); one copy, because a second would join Hubbaro as a second agent.
 gcloud run deploy hubbaro-agent --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
   --service-account "${AGENT_SA}" --no-allow-unauthenticated --min-instances=1 --no-cpu-throttling --quiet \
+  --cpu 1 --memory 2Gi --max-instances 1 \
   --set-env-vars "^@^CLOUD_PROVIDER=gcp@GCP_PROJECT_ID=${HOST}@SAAS_API_BASE_URL=${HUBBARO_API}@RELAY_TENANT_ID=${HUBBARO_ORG}@ENABLE_EXECUTION=true@HUBBARO_JOIN_CODE=${HUBBARO_JOIN_CODE}@HUBBARO_GCP_ONE_CONNECTION=true@HUBBARO_GCP_HOST_PROJECT=${HOST}@HUBBARO_GCP_PROJECTS=${JOINED_PROJECTS}@HUBBARO_GCP_AGENT_ACCOUNT=${AGENT_SA}@HUBBARO_GCP_CHANGE_ACCOUNT=${CHANGE_SA}@HUBBARO_GCP_ROLES=${JOINED_ROLES}@HUBBARO_GCP_STATE_BUCKET=${BUCKET}@HUBBARO_GCP_BILLING_ACCOUNT=${BILLING}@HUBBARO_GCP_BILLING_READ=${BILLING_READ}@HUBBARO_GCP_REGION=${REGION}" \
   >/dev/null
+# THE AGENT KEEPS ITSELF ON HUBBARO'S LIVE RELEASE (24 Nov 2026): it may change only its own Cloud Run service (to run
+# each release's signed image digest) and run as its own account - nothing else in the project.
+gcloud run services add-iam-policy-binding hubbaro-agent --project "${HOST}" --region "${REGION}" \
+  --member "serviceAccount:${AGENT_SA}" --role roles/run.developer --quiet >/dev/null
+gcloud iam service-accounts add-iam-policy-binding "${AGENT_SA}" --project "${HOST}" \
+  --member "serviceAccount:${AGENT_SA}" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null
+say "  the agent may update only its own Cloud Run service, to stay on Hubbaro's live release"
 
 step "Done"
 say "The agent is asking to join your Hubbaro organisation. Approve it on the Connect page (or ask Hubbaro AI)."
