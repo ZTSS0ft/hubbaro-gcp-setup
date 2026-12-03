@@ -136,6 +136,11 @@ gcloud iam service-accounts add-iam-policy-binding "${AGENT_SA}" --project "${HO
 
 ROLE_LIST=""
 for R in ${ROLES}; do ROLE_LIST="${ROLE_LIST:+${ROLE_LIST}, }'${R}'"; done
+# NETWORK RULES ON ONE MACHINE (3 Dec 2026): each project's own narrow role (core/gcp_one_connection.network_rules_role),
+# so a network rule job is given only firewall rules and the machine's tags.
+NETWORK_ROLE_ID="hubbaroNetworkRules"
+NETWORK_PERMISSIONS="compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.get,compute.networks.updatePolicy,compute.instances.get,compute.instances.setTags,compute.globalOperations.get,compute.zoneOperations.get"
+for P in "${PROJECT_LIST[@]}"; do ROLE_LIST="${ROLE_LIST}, 'projects/${P}/roles/${NETWORK_ROLE_ID}'"; done
 COND_FILE="$(mktemp)"
 trap 'rm -f "${COND_FILE}"' EXIT
 cat > "${COND_FILE}" <<EOF
@@ -151,6 +156,14 @@ for P in "${PROJECT_LIST[@]}"; do
       --condition=None --quiet >/dev/null
     say "  read: ${R}"
   done
+  if gcloud iam roles describe "${NETWORK_ROLE_ID}" --project "${P}" >/dev/null 2>&1; then
+    gcloud iam roles update "${NETWORK_ROLE_ID}" --project "${P}" --quiet --permissions "${NETWORK_PERMISSIONS}" >/dev/null
+  else
+    gcloud iam roles create "${NETWORK_ROLE_ID}" --project "${P}" --title "Hubbaro network rules (one machine)" --stage GA \
+      --description "Given to hubbaro-change for one approved network rule job: firewall rules and one machine's tags." \
+      --permissions "${NETWORK_PERMISSIONS}" >/dev/null
+  fi
+  say "  network rules role: ${NETWORK_ROLE_ID} (given only for an approved job)"
   if gcloud iam roles describe "${GRANT_ROLE}" --project "${P}" >/dev/null 2>&1; then
     gcloud iam roles update "${GRANT_ROLE}" --project "${P}" --quiet \
       --permissions resourcemanager.projects.getIamPolicy,resourcemanager.projects.setIamPolicy >/dev/null
@@ -193,6 +206,39 @@ else
   say "  Skipped: you do not administer the billing account. Hubbaro's Connect page shows who can add it later."
 fi
 
+# CLOUD RUNS (3 Dec 2026, claude/integrations-in-the-cloud-plan.md decision 2; relay/integration_run_start.py): each
+# integration pipeline run is one execution of this Cloud Run job, never the agent itself. The job runs as its own
+# account, which can only read its job and write its result in its own bucket. The agent may update and run THIS job
+# only (to move it to its own image digest, then run it) and act as that one account. No retries; 24 hours at most.
+step "Cloud runs (integration pipelines in ${HOST})"
+RUN_SA="hubbaro-run@${HOST}.iam.gserviceaccount.com"
+RUNS_BUCKET="${HUBBARO_RUNS_BUCKET:-hubbaro-runs-${HOST}}"
+RUN_JOB="hubbaro-integration-run"
+gcloud iam service-accounts create hubbaro-run --project "${HOST}" \
+  --display-name "Hubbaro cloud runs (its own bucket only)" >/dev/null 2>&1 || say "  hubbaro-run already exists - reusing it"
+LIFECYCLE_FILE="$(mktemp)"
+printf '%s' '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30}}]}' > "${LIFECYCLE_FILE}"
+if ! gcloud storage buckets describe "gs://${RUNS_BUCKET}" --project "${HOST}" >/dev/null 2>&1; then
+  gcloud storage buckets create "gs://${RUNS_BUCKET}" --project "${HOST}" --location "${REGION}" \
+    --uniform-bucket-level-access --public-access-prevention >/dev/null
+fi
+gcloud storage buckets update "gs://${RUNS_BUCKET}" --lifecycle-file "${LIFECYCLE_FILE}" >/dev/null
+rm -f "${LIFECYCLE_FILE}"
+for M in "${AGENT_SA}" "${RUN_SA}"; do
+  for R in roles/storage.objectViewer roles/storage.objectCreator; do
+    gcloud storage buckets add-iam-policy-binding "gs://${RUNS_BUCKET}" --member "serviceAccount:${M}" --role "${R}" >/dev/null
+  done
+done
+gcloud run jobs deploy "${RUN_JOB}" --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
+  --service-account "${RUN_SA}" --command python3 --args=-m,relay.integration_job \
+  --max-retries 0 --task-timeout 86400s --tasks 1 --cpu 1 --memory 2Gi \
+  --labels managed-by=hubbaro,hubbaro-purpose=integration-runs --quiet >/dev/null
+gcloud run jobs add-iam-policy-binding "${RUN_JOB}" --project "${HOST}" --region "${REGION}" \
+  --member "serviceAccount:${AGENT_SA}" --role roles/run.developer --quiet >/dev/null
+gcloud iam service-accounts add-iam-policy-binding "${RUN_SA}" --project "${HOST}" \
+  --member "serviceAccount:${AGENT_SA}" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null
+say "  job ${RUN_JOB} runs as ${RUN_SA}; files in gs://${RUNS_BUCKET} (kept 30 days)"
+
 step "Starting the agent"
 JOINED_ROLES="$(printf '%s' "${ROLES}" | tr ' ' ',')"
 JOINED_PROJECTS="$(IFS=','; printf '%s' "${PROJECT_LIST[*]}")"
@@ -201,7 +247,7 @@ JOINED_PROJECTS="$(IFS=','; printf '%s' "${PROJECT_LIST[*]}")"
 gcloud run deploy hubbaro-agent --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
   --service-account "${AGENT_SA}" --no-allow-unauthenticated --min-instances=1 --no-cpu-throttling --quiet \
   --cpu 1 --memory 2Gi --max-instances 1 \
-  --set-env-vars "^@^CLOUD_PROVIDER=gcp@GCP_PROJECT_ID=${HOST}@SAAS_API_BASE_URL=${HUBBARO_API}@RELAY_TENANT_ID=${HUBBARO_ORG}@ENABLE_EXECUTION=true@HUBBARO_JOIN_CODE=${HUBBARO_JOIN_CODE}@HUBBARO_GCP_ONE_CONNECTION=true@HUBBARO_GCP_HOST_PROJECT=${HOST}@HUBBARO_GCP_PROJECTS=${JOINED_PROJECTS}@HUBBARO_GCP_AGENT_ACCOUNT=${AGENT_SA}@HUBBARO_GCP_CHANGE_ACCOUNT=${CHANGE_SA}@HUBBARO_GCP_ROLES=${JOINED_ROLES}@HUBBARO_GCP_STATE_BUCKET=${BUCKET}@HUBBARO_GCP_BILLING_ACCOUNT=${BILLING}@HUBBARO_GCP_BILLING_READ=${BILLING_READ}@HUBBARO_GCP_REGION=${REGION}" \
+  --set-env-vars "^@^CLOUD_PROVIDER=gcp@GCP_PROJECT_ID=${HOST}@SAAS_API_BASE_URL=${HUBBARO_API}@RELAY_TENANT_ID=${HUBBARO_ORG}@ENABLE_EXECUTION=true@HUBBARO_JOIN_CODE=${HUBBARO_JOIN_CODE}@HUBBARO_GCP_ONE_CONNECTION=true@HUBBARO_GCP_HOST_PROJECT=${HOST}@HUBBARO_GCP_PROJECTS=${JOINED_PROJECTS}@HUBBARO_GCP_AGENT_ACCOUNT=${AGENT_SA}@HUBBARO_GCP_CHANGE_ACCOUNT=${CHANGE_SA}@HUBBARO_GCP_ROLES=${JOINED_ROLES}@HUBBARO_GCP_STATE_BUCKET=${BUCKET}@HUBBARO_GCP_BILLING_ACCOUNT=${BILLING}@HUBBARO_GCP_BILLING_READ=${BILLING_READ}@HUBBARO_GCP_REGION=${REGION}@HUBBARO_RUN_JOB=projects/${HOST}/locations/${REGION}/jobs/${RUN_JOB}@HUBBARO_RUNS_BUCKET=${RUNS_BUCKET}" \
   >/dev/null
 # THE AGENT KEEPS ITSELF ON HUBBARO'S LIVE RELEASE (24 Nov 2026): it may change only its own Cloud Run service (to run
 # each release's signed image digest) and run as its own account - nothing else in the project.
@@ -218,11 +264,14 @@ say
 say "To remove everything later:"
 say "  gcloud run services delete hubbaro-agent --project ${HOST} --region ${REGION}"
 say "  gcloud storage rm -r gs://${BUCKET}"
+say "  gcloud run jobs delete ${RUN_JOB} --project ${HOST} --region ${REGION}"
+say "  gcloud storage rm -r gs://${RUNS_BUCKET}"
 for P in "${PROJECT_LIST[@]}"; do
   for R in roles/viewer roles/cloudasset.viewer "projects/${P}/roles/${GRANT_ROLE}"; do
     say "  gcloud projects remove-iam-policy-binding ${P} --member serviceAccount:${AGENT_SA} --role ${R} --all"
   done
   say "  gcloud iam roles delete ${GRANT_ROLE} --project ${P}"
 done
+say "  gcloud iam service-accounts delete ${RUN_SA} --project ${HOST}"
 say "  gcloud iam service-accounts delete ${CHANGE_SA} --project ${HOST}"
 say "  gcloud iam service-accounts delete ${AGENT_SA} --project ${HOST}"
