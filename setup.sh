@@ -398,6 +398,27 @@ fi
 if [ "${RUN_EXTERNAL:-no}" = "yes" ]; then
   runner external ext
 fi
+# AIRLOCK WRITER KEYS (3 Dec 2026, relay/airlock.py): with a runner on, one Secret Manager secret per runner side,
+# made here with a fixed name, so the agent's airlock signing key outlives a restart. The agent may add, read and
+# destroy versions of THESE secrets only (granted on each secret, not the project); no runner and no other account
+# can read them. One active version at a time (Secret Manager bills per active version; the first six are free).
+if [ "${RUN_INTERNAL:-no}" = "yes" ] || [ "${RUN_EXTERNAL:-no}" = "yes" ]; then
+  gcloud services enable secretmanager.googleapis.com --project "${HOST}" >/dev/null 2>&1 || true
+  for K in internal external; do
+    case "${K}" in internal) ON="${RUN_INTERNAL:-no}" ;; *) ON="${RUN_EXTERNAL:-no}" ;; esac
+    [ "${ON}" = "yes" ] || continue
+    AIRLOCK_KEY_NAME="hubbaro-airlock-writer-${K}"
+    gcloud secrets create "${AIRLOCK_KEY_NAME}" --project "${HOST}" --replication-policy automatic \
+      --labels "managed-by=hubbaro,hubbaro-purpose=airlock-writer-key" >/dev/null 2>&1 \
+      || say "  ${AIRLOCK_KEY_NAME} already exists - reusing it"
+    for R in roles/secretmanager.secretVersionManager roles/secretmanager.secretAccessor; do
+      gcloud secrets add-iam-policy-binding "${AIRLOCK_KEY_NAME}" --project "${HOST}" \
+        --member "serviceAccount:${AGENT_SA}" --role "${R}" --condition=None --quiet >/dev/null
+    done
+  done
+  RUNNER_ENV="${RUNNER_ENV}@HUBBARO_AIRLOCK_KEY_STORE=secretmanager"
+  say "  airlock signing keys: kept in hubbaro-airlock-writer-* secrets that only ${AGENT_SA} can use"
+fi
 if [ "${RUN_TRIGGERS:-no}" = "yes" ] && [ -n "${RUNNER_ENV}" ]; then
   step "Triggers (files arriving in a bucket you pick)"
   gcloud services enable eventarc.googleapis.com pubsub.googleapis.com --project "${HOST}" >/dev/null 2>&1 || true
@@ -484,6 +505,10 @@ if [ -n "${EVENTS_SA:-}" ]; then
   say "  gcloud eventarc triggers list --project ${HOST} --filter labels.managed-by=hubbaro   (delete each one listed)"
   say "  gcloud iam service-accounts delete ${EVENTS_SA} --project ${HOST}"
 fi
+case "${RUNNER_ENV}" in *HUBBARO_AIRLOCK_KEY_STORE*)
+  for K in internal external; do
+    say "  gcloud secrets delete hubbaro-airlock-writer-${K} --project ${HOST}   (if it was made)"
+  done ;; esac
 case "${RUNNER_ENV}" in *HUBBARO_RUN_PRINCIPAL_INTERNAL*)
   say "  gcloud iam roles delete hubbaroRunSqlUsers --project ${HOST}" ;; esac
 if [ -n "${EVENTS_SA:-}" ]; then
