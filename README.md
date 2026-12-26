@@ -8,7 +8,7 @@ It is public so you can read every command before you run it. It contains no sec
 
 | What | Rights |
 |---|---|
-| `hubbaro-agent` service account | Read only: Viewer and Cloud Asset Viewer on each project you choose; BigQuery read in the first project (for a billing export); Billing Account Viewer if you administer the billing account |
+| `hubbaro-agent` service account | Read only: Viewer and Cloud Asset Viewer on each project you choose; BigQuery read in the first project (for a billing export); Billing Account Viewer on the first project's billing account only if you administer it and it pays only for your own projects (those you chose, or in that project's organisation) |
 | Hubbaro agent on Cloud Run, in the first project | Runs as `hubbaro-agent`. Joins Hubbaro without a key, and an administrator approves it |
 | `hubbaro-tfstate-<project>` bucket | Private, versioned, public access prevented. Only `hubbaro-agent` can read and write it |
 | `hubbaro-change` service account | **No roles.** `hubbaro-agent` may act as it, which gives nothing by itself |

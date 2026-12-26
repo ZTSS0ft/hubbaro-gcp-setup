@@ -11,7 +11,8 @@
 #
 # WHAT THIS CREATES, and nothing else:
 #   - hubbaro-agent: a service account that can READ the projects you choose (Viewer, Cloud Asset Viewer; BigQuery
-#     read in the first project, for a billing export), and your billing account if you are allowed to give that;
+#     read in the first project, for a billing export), and your billing account if you are allowed to give that and
+#     it pays only for your own projects;
 #   - the Hubbaro agent on Cloud Run in the first project, running as hubbaro-agent. It joins Hubbaro WITHOUT A KEY:
 #     it proves its project with Google's own signed token, and an administrator approves it in Hubbaro;
 #   - a private bucket for Terraform state (uniform access, versioning, public access prevented). Only hubbaro-agent
@@ -34,6 +35,12 @@
 # runner inside your VPC; RUN_EXTERNAL=yes adds a runner for outside addresses only; RUN_TRIGGERS=yes lets files
 # arriving in a bucket you pick start a pipeline. See "TWO ISOLATED RUNNERS" below for exactly what each creates.
 #
+# SERVER SCRIPTS, OFF BY DEFAULT (21 Dec 2026): set SERVER_SCRIPTS=yes and Run on machines may run an approved bash or
+# PowerShell script on ONE of your machines no Hubbaro agent reaches, through Google's own OS Config agent (never SSH).
+# It adds, in each chosen project, the custom role "Hubbaro server scripts" (OS policy assignments, their reports, and
+# setting a machine's labels) and turns on the OS Config API. hubbaro-change is given that role only for a job someone
+# other than the asker approved, with an end time Google enforces; the job's policy names that one machine.
+#
 # We recommend Google's Domain restricted sharing policy (iam.allowedPolicyMemberDomains) if your projects are in an
 # organisation: Google then refuses any role given to an account outside your organisation.
 #
@@ -41,7 +48,9 @@
 #
 # You need: permission to create service accounts, custom roles and Cloud Run services, and to set IAM policy, in the
 # projects you choose (Owner, or Project IAM Admin with Service Account Admin, Role Administrator, Cloud Run Admin and
-# Storage Admin). Billing Account Viewer is given only if you administer the billing account; otherwise it is skipped.
+# Storage Admin). Billing Account Viewer is given only on the billing account linked to the first project, only if you
+# administer it, and only if every project it pays for is one you chose or is in that project's own organisation;
+# otherwise it is skipped.
 
 set -euo pipefail
 
@@ -143,6 +152,38 @@ gcloud iam service-accounts add-iam-policy-binding "${CHANGE_SA}" --project "${H
 gcloud iam service-accounts add-iam-policy-binding "${AGENT_SA}" --project "${HOST}" \
   --member "serviceAccount:${AGENT_SA}" --role roles/iam.serviceAccountTokenCreator --condition=None --quiet >/dev/null
 
+# THE AGENT IMAGE IS HUBBARO'S, SO HUBBARO LETS THIS PROJECT READ IT (26 Dec 2026). Cloud Run pulls the image as this
+# project's Cloud Run service agent, so that account and hubbaro-agent are given READ ONLY on Hubbaro's one agent image
+# repository - by Hubbaro, the moment you ask, with the join code your approval gave this script (it holds for this
+# one project only). Nothing in your project changes for this.
+step "Letting this project read the Hubbaro agent image"
+HOST_NUMBER="$(gcloud projects describe "${HOST}" --format='value(projectNumber)')"
+IMAGE_ACCESS="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${HUBBARO_API}/gcp/one-connection/image-access" \
+  -H 'Content-Type: application/json' \
+  -d "{\"org\": \"${HUBBARO_ORG}\", \"join_code\": \"${HUBBARO_JOIN_CODE}\", \"project\": \"${HOST}\", \"project_number\": \"${HOST_NUMBER}\"}" \
+  || true)"
+if [ "${IMAGE_ACCESS}" = "200" ]; then
+  say "  ${AGENT_SA} and this project's Cloud Run service agent may read the agent image (read only)"
+else
+  say "  Hubbaro did not give this project read on the agent image (answer ${IMAGE_ACCESS:-none}). Run the setup again"
+  say "  from the Connect page in a few minutes; what was made so far is reused."
+  exit 1
+fi
+# Google takes up to a few minutes to apply a new reader everywhere: the FIRST deploy of the image waits for it.
+with_image_read() {
+  local i err
+  err="$(mktemp)"
+  for i in 1 2 3 4 5 6 7 8 9; do
+    if "$@" 2>"${err}"; then rm -f "${err}"; return 0; fi
+    if ! grep -q -e "permission to read the image" -e "downloadArtifacts" "${err}"; then
+      cat "${err}" >&2; rm -f "${err}"; return 1
+    fi
+    say "  waiting for Google to apply the image read (try ${i} of 9)..."
+    sleep 20
+  done
+  cat "${err}" >&2; rm -f "${err}"; return 1
+}
+
 # CHOOSE, DON'T TYPE: run in Cloud Shell (a terminal) with none of these set, the step asks, and lists your networks and
 # subnets to pick from by number. Set them before running to skip the questions.
 pick() {  # pick <prompt> <items...> -> the chosen item on stdout
@@ -186,6 +227,19 @@ for P in "${PROJECT_LIST[@]}"; do ROLE_LIST="${ROLE_LIST}, 'projects/${P}/roles/
 # RUN_INTERNAL=yes: the agent may also add these DATA roles - each later given to hubbaro-run-internal ONLY, on ONE
 # resource (an IAM condition naming it) and with an end time Google enforces, after a person other than the asker
 # approved the exact plan in Hubbaro. Google refuses any other role.
+# SERVER SCRIPTS (21 Dec 2026, core/cloud_script_route.py), only with SERVER_SCRIPTS=yes: each project's own role, so a
+# script job is given an OS policy assignment for its one machine, its report and that machine's label - nothing else.
+SCRIPTS_ROLE_ID="hubbaroServerScripts"
+SCRIPTS_PERMISSIONS="osconfig.osPolicyAssignments.create,osconfig.osPolicyAssignments.delete,osconfig.osPolicyAssignments.get,osconfig.osPolicyAssignmentReports.get,compute.instances.get,compute.instances.setLabels,compute.zoneOperations.get"
+if [ -z "${SERVER_SCRIPTS:-}" ] && [ -t 0 ]; then
+  read -r -p "Let approved jobs run a script on a machine no Hubbaro agent reaches, through Google's OS Config agent? [y/N] " A
+  [[ "${A}" =~ ^[Yy] ]] && SERVER_SCRIPTS=yes
+fi
+SERVER_SCRIPTS_ON=false
+if [ "${SERVER_SCRIPTS:-no}" = "yes" ]; then
+  SERVER_SCRIPTS_ON=true
+  for P in "${PROJECT_LIST[@]}"; do ROLE_LIST="${ROLE_LIST}, 'projects/${P}/roles/${SCRIPTS_ROLE_ID}'"; done
+fi
 RUN_DATA_ROLES="roles/storage.objectViewer roles/storage.objectUser roles/cloudsql.client roles/cloudsql.instanceUser"
 if [ "${RUN_INTERNAL:-no}" = "yes" ]; then
   for R in ${RUN_DATA_ROLES}; do ROLE_LIST="${ROLE_LIST}, '${R}'"; done
@@ -213,6 +267,18 @@ for P in "${PROJECT_LIST[@]}"; do
       --permissions "${NETWORK_PERMISSIONS}" >/dev/null
   fi
   say "  network rules role: ${NETWORK_ROLE_ID} (given only for an approved job)"
+  if [ "${SERVER_SCRIPTS_ON}" = "true" ]; then
+    gcloud services enable osconfig.googleapis.com --project "${P}" >/dev/null 2>&1 \
+      || say "  (the OS Config API was not turned on in ${P}; scripts there will say so)"
+    if gcloud iam roles describe "${SCRIPTS_ROLE_ID}" --project "${P}" >/dev/null 2>&1; then
+      gcloud iam roles update "${SCRIPTS_ROLE_ID}" --project "${P}" --quiet --permissions "${SCRIPTS_PERMISSIONS}" >/dev/null
+    else
+      gcloud iam roles create "${SCRIPTS_ROLE_ID}" --project "${P}" --title "Hubbaro server scripts (one machine)" --stage GA \
+        --description "Given to hubbaro-change for one approved script job: an OS policy assignment for one machine, its report and that machine's label." \
+        --permissions "${SCRIPTS_PERMISSIONS}" >/dev/null
+    fi
+    say "  server scripts role: ${SCRIPTS_ROLE_ID} (given only for an approved job)"
+  fi
   if gcloud iam roles describe "${GRANT_ROLE}" --project "${P}" >/dev/null 2>&1; then
     gcloud iam roles update "${GRANT_ROLE}" --project "${P}" --quiet \
       --permissions resourcemanager.projects.getIamPolicy,resourcemanager.projects.setIamPolicy >/dev/null
@@ -244,13 +310,42 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --member "service
 say "  private; only ${AGENT_SA} can read and write it"
 
 step "Billing (read-only)"
+# ONLY A BILLING ACCOUNT THAT IS YOURS (26 Dec 2026). Billing Account Viewer shows the costs of EVERY project a billing
+# account pays for, so it is given only on the billing account linked to ${HOST}, and only when every project that
+# account pays for is one you chose here or is in ${HOST}'s own Google Cloud organisation. A billing account that also
+# pays for projects outside both (a reseller's, a parent company's, a supplier's) is never given - even when you
+# administer it - because the agent would then see those other projects' costs.
 BILLING="$(gcloud billing projects describe "${HOST}" --format='value(billingAccountName)' 2>/dev/null \
   | sed 's#billingAccounts/##' || true)"
 BILLING_READ=false
-if [ -n "${BILLING}" ] && gcloud billing accounts add-iam-policy-binding "${BILLING}" \
+org_of() {  # org_of <project> -> its organisation id, or nothing
+  gcloud projects get-ancestors "$1" --format='csv[no-heading](type,id)' 2>/dev/null \
+    | awk -F, '$1 == "organization" { print $2 }' || true
+}
+billing_is_yours() {  # billing_is_yours <billing account>: every project it pays for is chosen, or in HOST's organisation
+  local acct="$1" linked p host_org
+  linked="$(gcloud billing projects list --billing-account "${acct}" --format='value(projectId)' 2>/dev/null)" || return 1
+  [ -n "${linked}" ] || return 1
+  host_org="$(org_of "${HOST}")"
+  while IFS= read -r p; do
+    [ -n "${p}" ] || continue
+    case ",${PROJECTS}," in *",${p},"*) continue ;; esac
+    [ -n "${host_org}" ] && [ "$(org_of "${p}")" = "${host_org}" ] && continue
+    return 1
+  done <<< "${linked}"
+  return 0
+}
+if [ -z "${BILLING}" ]; then
+  say "  Skipped: ${HOST} has no billing account linked."
+elif ! billing_is_yours "${BILLING}"; then
+  say "  Skipped: billing account ${BILLING} also pays for projects that are neither chosen here nor in ${HOST}'s"
+  say "  organisation (or you may not list what it pays for), so the agent is not given it: it would see their costs."
+  say "  If those projects are yours, run this again with them in HUBBARO_PROJECTS."
+  BILLING=""
+elif gcloud billing accounts add-iam-policy-binding "${BILLING}" \
      --member "serviceAccount:${AGENT_SA}" --role roles/billing.viewer >/dev/null 2>&1; then
   BILLING_READ=true
-  say "  Billing Account Viewer on ${BILLING}"
+  say "  Billing Account Viewer on ${BILLING} (it pays only for your projects)"
 else
   say "  Skipped: you do not administer the billing account. Hubbaro's Connect page shows who can add it later."
 fi
@@ -278,7 +373,7 @@ for M in "${AGENT_SA}" "${RUN_SA}"; do
     gcloud storage buckets add-iam-policy-binding "gs://${RUNS_BUCKET}" --member "serviceAccount:${M}" --role "${R}" >/dev/null
   done
 done
-gcloud run jobs deploy "${RUN_JOB}" --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
+with_image_read gcloud run jobs deploy "${RUN_JOB}" --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
   --service-account "${RUN_SA}" --command python3 --args=-m,relay.integration_job \
   --max-retries 0 --task-timeout 86400s --tasks 1 --cpu 1 --memory 2Gi \
   --labels managed-by=hubbaro,hubbaro-purpose=integration-runs --quiet >/dev/null
@@ -317,6 +412,9 @@ fi
 #     starts the pipeline's approved version. Creates hubbaro-events, which may only call the agent; the agent makes
 #     each bucket's trigger only after a person approves it in Hubbaro.
 HOST_NUMBER="${HOST_NUMBER:-$(gcloud projects describe "${HOST}" --format='value(projectNumber)')}"
+# THE AGENT'S SETTINGS ARE ONE "|"-SEPARATED LIST (15 Dec 2026, OPS-4): it was "@"-separated ("^@^"), and every
+# service-account address carries an "@", so gcloud run deploy refused it ("Bad syntax for dict arg") and no client's
+# Google connection could ever start its agent. No setting value carries a "|".
 RUNNER_ENV=""
 runner() {  # runner <kind: internal|external> <prefix: int|ext>
   local KIND="$1" PFX="$2" SA_NAME="hubbaro-run-$1" JOB="hubbaro-run-$1" BKT="hubbaro-runs-$2-${HOST}"
@@ -354,7 +452,7 @@ runner() {  # runner <kind: internal|external> <prefix: int|ext>
   rm -f "${COND_FILE}.sec"
   local UP; UP="$(printf '%s' "${KIND}" | tr '[:lower:]' '[:upper:]')"
   # The runner contract's settings (relay/cloud_runners.py): <setting>_<KIND>, names only.
-  RUNNER_ENV="${RUNNER_ENV}@HUBBARO_RUN_JOB_${UP}=projects/${HOST}/locations/${REGION}/jobs/${JOB}@HUBBARO_RUNS_BUCKET_${UP}=${BKT}@HUBBARO_RUN_IDENTITY_${UP}=${SA_NAME}@HUBBARO_RUN_ENVIRONMENT_${UP}=Cloud Run ${REGION}"
+  RUNNER_ENV="${RUNNER_ENV}|HUBBARO_RUN_JOB_${UP}=projects/${HOST}/locations/${REGION}/jobs/${JOB}|HUBBARO_RUNS_BUCKET_${UP}=${BKT}|HUBBARO_RUN_IDENTITY_${UP}=${SA_NAME}|HUBBARO_RUN_ENVIRONMENT_${UP}=Cloud Run ${REGION}"
   say "  ${KIND} runner: job ${JOB} as ${SA}; files in gs://${BKT}; secrets integrate-${PFX}-* only"
 }
 if [ "${RUN_INTERNAL:-no}" = "yes" ] || [ "${RUN_EXTERNAL:-no}" = "yes" ]; then
@@ -376,7 +474,7 @@ if [ "${RUN_INTERNAL:-no}" = "yes" ]; then
     say "  turned on Private Google Access on ${RUN_SUBNET} (needed to reach Cloud Storage and Secret Manager privately)"
   fi
   runner internal int
-  RUNNER_ENV="${RUNNER_ENV}@HUBBARO_RUN_NETWORK_INTERNAL=${RUN_NETWORK}@HUBBARO_RUN_SUBNET_INTERNAL=${RUN_SUBNET}@HUBBARO_RUN_PRINCIPAL_INTERNAL=hubbaro-run-internal@${HOST}.iam.gserviceaccount.com"
+  RUNNER_ENV="${RUNNER_ENV}|HUBBARO_RUN_NETWORK_INTERNAL=${RUN_NETWORK}|HUBBARO_RUN_SUBNET_INTERNAL=${RUN_SUBNET}|HUBBARO_RUN_PRINCIPAL_INTERNAL=hubbaro-run-internal@${HOST}.iam.gserviceaccount.com"
   # A DATABASE LOGIN FOR THE INTERNAL RUNNER (Cloud SQL IAM sign-in): the agent may make and remove Cloud SQL users -
   # only for hubbaro-run-internal, which Hubbaro checks; what a user may do inside a database is your own GRANT.
   # Pub/Sub cannot take a condition on a project role, so a subscription's or topic's role is set on that one
@@ -416,7 +514,7 @@ if [ "${RUN_INTERNAL:-no}" = "yes" ] || [ "${RUN_EXTERNAL:-no}" = "yes" ]; then
         --member "serviceAccount:${AGENT_SA}" --role "${R}" --condition=None --quiet >/dev/null
     done
   done
-  RUNNER_ENV="${RUNNER_ENV}@HUBBARO_AIRLOCK_KEY_STORE=secretmanager"
+  RUNNER_ENV="${RUNNER_ENV}|HUBBARO_AIRLOCK_KEY_STORE=secretmanager"
   say "  airlock signing keys: kept in hubbaro-airlock-writer-* secrets that only ${AGENT_SA} can use"
 fi
 if [ "${RUN_TRIGGERS:-no}" = "yes" ] && [ -n "${RUNNER_ENV}" ]; then
@@ -446,7 +544,7 @@ if [ "${RUN_TRIGGERS:-no}" = "yes" ] && [ -n "${RUNNER_ENV}" ]; then
     --role "projects/${HOST}/roles/${TRIG_ROLE_ID}" --condition=None --quiet >/dev/null
   gcloud iam service-accounts add-iam-policy-binding "${EVENTS_SA}" --project "${HOST}" \
     --member "serviceAccount:${AGENT_SA}" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null
-  RUNNER_ENV="${RUNNER_ENV}@HUBBARO_RUN_TRIGGERS_ACCOUNT=${EVENTS_SA}"
+  RUNNER_ENV="${RUNNER_ENV}|HUBBARO_RUN_TRIGGERS_ACCOUNT=${EVENTS_SA}"
   say "  hubbaro-events may call the agent only (given when the agent starts)"
 fi
 
@@ -458,7 +556,7 @@ JOINED_PROJECTS="$(IFS=','; printf '%s' "${PROJECT_LIST[*]}")"
 gcloud run deploy hubbaro-agent --project "${HOST}" --region "${REGION}" --image "${AGENT_IMAGE}" \
   --service-account "${AGENT_SA}" --no-allow-unauthenticated --min-instances=1 --no-cpu-throttling --quiet \
   --cpu 1 --memory 2Gi --max-instances 1 \
-  --set-env-vars "^@^CLOUD_PROVIDER=gcp@GCP_PROJECT_ID=${HOST}@SAAS_API_BASE_URL=${HUBBARO_API}@RELAY_TENANT_ID=${HUBBARO_ORG}@ENABLE_EXECUTION=true@HUBBARO_JOIN_CODE=${HUBBARO_JOIN_CODE}@HUBBARO_GCP_ONE_CONNECTION=true@HUBBARO_GCP_HOST_PROJECT=${HOST}@HUBBARO_GCP_PROJECTS=${JOINED_PROJECTS}@HUBBARO_GCP_AGENT_ACCOUNT=${AGENT_SA}@HUBBARO_GCP_CHANGE_ACCOUNT=${CHANGE_SA}@HUBBARO_GCP_ROLES=${JOINED_ROLES}@HUBBARO_GCP_STATE_BUCKET=${BUCKET}@HUBBARO_GCP_BILLING_ACCOUNT=${BILLING}@HUBBARO_GCP_BILLING_READ=${BILLING_READ}@HUBBARO_GCP_REGION=${REGION}@HUBBARO_RUN_JOB=projects/${HOST}/locations/${REGION}/jobs/${RUN_JOB}@HUBBARO_RUNS_BUCKET=${RUNS_BUCKET}@HUBBARO_RUN_SECRETS=${RUN_SECRETS_KIND}${RUNNER_ENV}" \
+  --set-env-vars "^|^CLOUD_PROVIDER=gcp|GCP_PROJECT_ID=${HOST}|SAAS_API_BASE_URL=${HUBBARO_API}|RELAY_TENANT_ID=${HUBBARO_ORG}|ENABLE_EXECUTION=true|HUBBARO_JOIN_CODE=${HUBBARO_JOIN_CODE}|HUBBARO_GCP_ONE_CONNECTION=true|HUBBARO_AGENT_NAME=gcp-${HOST}|HUBBARO_GCP_HOST_PROJECT=${HOST}|HUBBARO_GCP_PROJECTS=${JOINED_PROJECTS}|HUBBARO_GCP_AGENT_ACCOUNT=${AGENT_SA}|HUBBARO_GCP_CHANGE_ACCOUNT=${CHANGE_SA}|HUBBARO_GCP_ROLES=${JOINED_ROLES}|HUBBARO_GCP_STATE_BUCKET=${BUCKET}|HUBBARO_GCP_BILLING_ACCOUNT=${BILLING}|HUBBARO_GCP_BILLING_READ=${BILLING_READ}|HUBBARO_GCP_REGION=${REGION}|HUBBARO_RUN_JOB=projects/${HOST}/locations/${REGION}/jobs/${RUN_JOB}|HUBBARO_RUNS_BUCKET=${RUNS_BUCKET}|HUBBARO_GCP_SERVER_SCRIPTS=${SERVER_SCRIPTS_ON}|HUBBARO_RUN_SECRETS=${RUN_SECRETS_KIND}${RUNNER_ENV}" \
   >/dev/null
 if [ -n "${EVENTS_SA:-}" ]; then
   gcloud run services add-iam-policy-binding hubbaro-agent --project "${HOST}" --region "${REGION}" \
@@ -487,6 +585,7 @@ for P in "${PROJECT_LIST[@]}"; do
     say "  gcloud projects remove-iam-policy-binding ${P} --member serviceAccount:${AGENT_SA} --role ${R} --all"
   done
   say "  gcloud iam roles delete ${GRANT_ROLE} --project ${P}"
+  if [ "${SERVER_SCRIPTS_ON}" = "true" ]; then say "  gcloud iam roles delete ${SCRIPTS_ROLE_ID} --project ${P}"; fi
 done
 if [ -n "${RUN_SECRETS_KIND}" ]; then
   say "  gcloud projects remove-iam-policy-binding ${HOST} --member serviceAccount:${RUN_SA} --role roles/secretmanager.secretAccessor --all"
